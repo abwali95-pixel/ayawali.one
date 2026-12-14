@@ -18,8 +18,29 @@ export interface KV {
 
 const onNetlify = () => Boolean(process.env.NETLIFY || process.env.NETLIFY_BLOBS_CONTEXT || (globalThis as { netlifyBlobsContext?: unknown }).netlifyBlobsContext);
 
+/** Fails a storage call that takes too long, so a slow store can never hang a page. */
+function timed<T>(p: Promise<T>, what: string, ms = 4000): Promise<T> {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    t = setTimeout(() => reject(new Error(`Storage timed out: ${what}`)), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(t));
+}
+
 function blobsKV(name: string): KV {
-  const store = () => getStore({ name, consistency: 'strong' });
+  const raw = blobsKVRaw(name);
+  return {
+    getJSON: (key) => timed(raw.getJSON(key), `get ${name}/${key}`),
+    setJSON: (key, value) => timed(raw.setJSON(key, value), `set ${name}/${key}`),
+    getBytes: (key) => timed(raw.getBytes(key), `get ${name}/${key}`),
+    setBytes: (key, data, type) => timed(raw.setBytes(key, data, type), `set ${name}/${key}`, 15000),
+    list: (prefix) => timed(raw.list(prefix), `list ${name}/${prefix}`),
+  };
+}
+
+function blobsKVRaw(name: string): KV {
+  // Strong reads go to an uncached endpoint; only stats needs them (read, add one, write).
+  const store = () => getStore(name === 'stats' ? { name, consistency: 'strong' } : { name });
   return {
     async getJSON<T>(key: string) {
       return ((await store().get(key, { type: 'json' })) as T | null) ?? null;
